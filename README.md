@@ -13,8 +13,10 @@ materials are available at every camp, including brand-new empty ones.
 - Native `ItemStackInfo` is **never** mutated, so native Quick Stack and the Item Retrieval
   Device keep working normally.
 
-Works in single-player (host), on a listen/host session, and on a dedicated server with remote
-clients. A single DLL ships to every end and role-gates itself at runtime.
+**Compatibility for this branch:** Test4 targets the Windows Steam client executable
+with PE timestamp `0x6b20e3db` and image size `0x09c95000`. The co-op test used a player-hosted
+world. Other executables, including the dedicated server, need separate verification.
+The mod skips initialization if the executable or any required entry bytes differ.
 
 > This repository is the **source**. Most players just install the prebuilt Windows binary from
 > wherever they got the mod. The source is here for people who want to read it, build it
@@ -54,26 +56,33 @@ All keys are optional; each falls back to a built-in default if absent. See
 
 ## How it works
 
-Everything is located by **unique AOB signature at load**, so it survives address-shifting game
-updates. Three roles, one binary:
+Before installing hooks, the mod checks the PE header and the first 24 bytes at
+seven hook targets and two inventory helpers. A game update or another mod changing
+one of those entries may trigger an `unsupported game build or modified entry point`
+message in `UE4SS.log`.
 
-- **Server (authority)** — every `reconcile_interval_ms` a *discovery reconcile* enumerates every
-  guild chest from the map-object manager and every base camp (including empty ones), then
-  cross-registers each guild chest's container into every same-guild camp's storage module. That
-  lets the native build/craft flow **consume** cross-camp. On a host/SP authority the native
-  material collector then reads the merged containers, so the display is correct for free.
+- **Host** — the host associates storage with its guild and camp. During material
+  queries and consumption, the storage filter includes chests from other camps in
+  that guild. The game handles the actual deduction on the host.
+- **Joining player** — the game can expose several inventories. The client matches
+  secondary container IDs against the list the game passes to each catalog or
+  placement scan. It temporarily appends the remote material slots to a matching
+  container and restores its original slots when the scan returns. Without a
+  match, the scan proceeds unchanged.
+- **First menu after joining** — a player may spawn inside a camp before the
+  entry event fires. The client requests materials as soon as it can identify a
+  camp and schedules a second request ten seconds later. Both requests share
+  the existing three-second throttle and five-second reply timeout with camp
+  and menu events. A world change resets the schedule.
 
-- **Remote client** — can't see far-camp containers, so it **displays** the guild total by minting
-  local item slots and appending them into a spare inventory container ("cont5") **only for the
-  duration of the native material scan** (three AOB-located detours). The per-item pool comes over
-  a custom transport channel (below), never over `ItemStackInfo`.
+### Checking co-op building
 
-- **Transport channel** — demand-driven and event-driven: the client tracks its current camp via
-  the `OnEnterBaseCamp`/`OnExitBaseCamp` hooks (no polling), fires a light trigger from a top-level
-  tick, the server resolves that client's camp, reads ground-truth container contents for
-  (guild − own), and replies over an engine RPC (`Debug_CheatCommand_ToServer` /
-  `Debug_ReceiveCheatCommand_ToClient` carrying a small `key:count,…` string). No `FindAllOf` on
-  any per-frame path.
+1. Put a building's required material in a normal chest at camp A. Leave the joining
+   player's inventory and camp B short of that material. Use camps in the same guild.
+2. Join at camp B. Check the first build menu, select the building and place it.
+   Check the quantity removed from camp A, then repeat with insufficient stock.
+3. Leave and rejoin. With `verbose = true`, compare `prefetch`, `poolBefore`, `catalog`
+   and `placement` in the client's `[ISGATE]` logs. A reply alone only confirms delivery.
 
 The heavy lifting is a single file: [`src/dllmain.cpp`](src/dllmain.cpp). It is thoroughly
 commented — start at the top-of-file architecture block and the `on_update` / `install` methods.
@@ -108,11 +117,9 @@ The macOS UE4SS port loads C++ mods from `ModName/dlls/main.dylib` and exports t
 pure recompile, though — here's an honest map of what ports cleanly vs. what needs real work,
 roughly in increasing difficulty:
 
-1. **Pure UE4SS reflection (ports cleanly):** role detection (`IsServer`/`IsDedicatedServer`),
-   the enter/exit-camp hooks, the transport request/reply RPCs, and the server-side discovery
-   reconcile + container cross-registration. These go through the UE4SS reflection API and use no
-   platform-specific tricks. **This is the whole server half and the transport, i.e. most of the
-   value.**
+1. **UE4SS reflection:** role detection, camp entry and exit events and the
+   request/reply channel use reflection. Both the host and client also depend on
+   native hooks and game-specific field offsets.
 
 2. **Compiler/OS shims (mechanical):**
    - `<Windows.h>` + `GetModuleFileNameW`/`MAX_PATH` (used only to find `config.txt` next to the
@@ -128,13 +135,9 @@ roughly in increasing difficulty:
    **`wchar_t` is 32-bit** and will mis-read every string. Use UE's `TCHAR` / `char16_t` / the
    `RC::CharType` typedef (and `FString`/`FName` APIs) instead of raw `wchar_t` for those reads.
 
-4. **The display-injection half (needs re-RE):** the three material-scan detours and the struct
-   offsets (`OFF_*`) were reverse-engineered from the **Windows x86-64** Palworld build. The AOB
-   byte signatures are x86-64 opcodes and will **not** match an arm64 binary, and struct offsets
-   may differ. If your macOS client is an arm64-native game process, this half has to be
-   re-located on that binary. Note the client-side *gate* (whether the craft is even allowed) is
-   tied to this display path — so without it, a remote client can request but the local menu may
-   still refuse. The server-authoritative consume itself does not depend on it.
+4. **Native code:** re-identify the seven hook sites, two inventory helpers and
+   structure offsets on the target platform. The current PE checks and x86-64
+   entry bytes apply only to the Windows build described above.
 
 If you get the reflection + transport half compiling and want help with the RE half, open an issue
 with your `UE4SS.log` (client and server) and what you're seeing.

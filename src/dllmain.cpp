@@ -16,20 +16,16 @@
 //                         Recipe icons (production line, workbench) read GetItemStackCount64 off the local
 //                         camp's ItemStackInfo, so they stay red unless the other camps' counts are added.
 //
-//   REMOTE CLIENT       — can't see far-camp containers, so it DISPLAYS the guild total by minting local
-//                         item slots and array-swapping them into a spare inventory container ("cont5")
-//                         only for the duration of the native material scan (3 detours). The
-//                         per-item pool comes over a custom TRANSPORT CHANNEL (below), never the ISI.
+//   REMOTE CLIENT       — resolves a secondary inventory container by matching its ID against
+//                         the IDs in the catalog or placement scan. The scan sees temporary
+//                         slots for remote materials. The real slots are restored on return.
 //
-//   TRANSPORT CHANNEL   — demand-driven, event-driven, ISI-free: the client tracks its current camp via the
-//                         OnEnterBaseCamp hook (no polling), fires a light trigger RPC from on_update (a safe
-//                         top-level tick), the server resolves that client's camp, reads GROUND-TRUTH
-//                         container contents for (guild - own), and replies over an engine RPC; the client
-//                         parses it into the pool. No FindAllOf in any per-frame path.
+//   TRANSPORT CHANNEL   — a client can spawn inside a base before the enter hook fires.
+//                         Prefetch the pool on join, then refresh once after ten seconds.
+//                         Entering a camp and opening a menu also request a refresh.
 //
-// Patch sites are located at load from reflected function names and how often each function is called.
-// A site is hooked only when that walk has exactly one answer, so a game update that moves code still
-// resolves, and a walk that becomes ambiguous is skipped instead of hooking a neighbour.
+// Test4 checks the Steam executable, seven hook targets and two container helpers
+// before installing any hooks.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -85,7 +81,7 @@ static const uintptr_t OFF_INV_MULTI    = 0x190;  // UPalPlayerInventoryData: UP
 static const uintptr_t OFF_MULTI_CONTS  = 0x38;   // UPalItemContainerMultiHelper: TArray<UPalItemContainer*>
 static const uintptr_t OFF_CONT_ID      = 0x38;   // UPalContainerBase.ID (FPalContainerId, 16 bytes)
 static const uintptr_t OFF_CONT_SLOTS   = 0x70;   // UPalItemContainer: TArray<UPalItemSlot*>
-static const uintptr_t OFF_CONT_OWNER   = 0xF8;   // UPalItemContainer.OwnerMapObjectInstanceId (FGuid; nonzero => camp-building storage)
+static const uintptr_t OFF_CONT_OWNER   = 0x110;   // UPalItemContainer.OwnerMapObjectInstanceId (FGuid; nonzero => camp-building storage)
 static const uintptr_t OFF_SLOT_CONT_ID = 0x11C;  // UPalItemSlot.ContainerId (FPalContainerId, 16 bytes)
 static const uintptr_t OFF_SLOT_ITEMID  = 0x12C;  // UPalItemSlot: FPalItemId.StaticId (FName)
 static const uintptr_t OFF_SLOT_COUNT   = 0x154;  // UPalItemSlot.StackCount (int32)
@@ -110,13 +106,11 @@ static bool hexToGuid(const std::wstring& hex, uint8_t out16[16]) {   // 32 hex 
 }
 
 //! The guild pool the client displays = {item id -> count}. Filled from the transport channel (hkChReply),
-//! NOT from the ISI. poolGet is used only by diagnostics.
+//! Recipe counts and diagnostics both read this pool.
 static std::vector<std::pair<FName, int32_t>> g_pool;
 static int32_t poolGet(const FName& id) { for (auto& kv : g_pool) if (kv.first == id) return kv.second; return -1; }
 
 // fwd decls (defined further down)
-static UObject* findCommonContainer();
-static UObject* findDonorContainer();
 static void mintPoolSlots();
 static void checkWorld(void* anyObj);
 static bool clientInCamp();   // PURE-READ local in-camp test (defined near chClientTrigger, needs OFF_PAWN_CAMPCHECK)
@@ -125,7 +119,7 @@ static bool chClientTrigger();
 // ============================================================================
 //  Role (single signal: UPalUtility::IsServer, verified in-game)
 // ============================================================================
-//! The SAME dll ships to both ends. The client-DISPLAY half (the 3 injection detours) runs ONLY on a pure
+//! The SAME dll ships to both ends. The client-DISPLAY half (catalog and placement scans) runs ONLY on a pure
 //! remote client — an authority (dedicated / host / standalone) reads the server-cross-registered containers
 //! natively and needs no display injection. So: DISPLAY <=> !IsServer ; SERVER work <=> IsServer.
 //! Pitfall: the TITLE menu is a local STANDALONE world where IsServer=true — so role must be computed from an
@@ -160,7 +154,7 @@ static bool isClient(void* = nullptr) {
 }
 
 // ============================================================================
-//  Client DISPLAY — mint local slots + transient array-swap into cont5
+//  Client DISPLAY — mint local slots + temporary slots in a scanned secondary container
 // ============================================================================
 //! We show an UNBOUNDED guild total by minting one local UPalItemSlot per pool item via the game's native
 //! factory (UPalItemUtility::CreateLocalItemSlot), collecting them into our own buffer, and TRANSIENTLY
@@ -169,9 +163,9 @@ static bool isClient(void* = nullptr) {
 //! the swap is a cheap pointer assignment per scan; minting is throttled to reply-time (g_poolDirty).
 static void* g_lastWc = nullptr;                 // a WorldContext from the detours (for the slot factory)
 static std::vector<UObject*> g_mintedSlots;      // our minted slots (append source)
-static RawTArray g_savedDonorArr{};              // cont5's real {data,num,max}, saved across the swap
-static std::vector<UObject*> g_swapBuf;          // [cont5's real slots...] + [minted slots...], cont5 points here during a scan
-static UObject* g_swapDonor = nullptr;           // the EXACT donor injectMinted swapped — restore must target THIS one, not a raced g_donorCont
+static RawTArray g_savedDonorArr{};              // the selected container's {data,num,max}, saved across the swap
+static std::vector<UObject*> g_swapBuf;          // real slots followed by temporary slots for this scan
+static UObject* g_swapDonor = nullptr;           // restore the exact container borrowed for this scan
 static bool g_swapped2 = false;
 static bool g_poolDirty = false;                 // reply arrived -> re-mint on the next detour tick
 static bool g_needTrigger = false;               // set by camp-enter / menu-open hooks; on_update fires the network trigger from a SAFE context
@@ -184,14 +178,101 @@ static const uint64_t CH_MIN_INTERVAL_MS  = 3000;
 static const uint64_t CH_REPLY_TIMEOUT_MS = 5000;
 static bool     g_awaitingReply = false;         // a trigger was sent, reply not yet received (in-flight guard)
 static uint64_t g_lastTrigAt    = 0;             // GetTickCount64 of the last trigger we sent
+
+// On initial join the pawn can already be inside a camp when enter events start.
+// Request an early snapshot, then refresh it once after server discovery.
+// Respect the existing single-flight and 3s request limit.
+struct JoinSync {
+    uint64_t next = 0;
+    int attempts = 0;
+    bool due(uint64_t now) const { return attempts < 2 && now >= next; }
+    void sent(uint64_t now) {
+        ++attempts;
+        next = now + 10000;
+    }
+};
+static JoinSync joinSync;
+static uint64_t snapshotAt = 0;
+static int buildTrace[2]{};
+static unsigned menuIndex = 0;
+
 static uint64_t g_myCalls   = 0;                 // triggers WE sent (chClientTrigger) — client-side
 static uint64_t g_hookFires = 0;                 // times the dev trigger UFunction fired locally (== g_myCalls iff nothing else calls it)
-static UObject* g_common    = nullptr;           // cached local player's Common container
-static UObject* g_donorCont = nullptr;           // cached donor container (cont5)
-//! NOTE: the local PlayerController / PlayerInventoryData are NOT cached — a cached UObject* can dangle when
-//! the game frees/recreates it without a world change, and reading a stale inventory's container array
-//! AV'd in findCommonContainer (crash_2026_07_26). These are all resolved live via FindFirstOf at their call
-//! sites, which only sit on cold or throttled paths (trigger path, or clientInCamp's 300ms cache).
+// Keep only IDs between queries. Resolve the live container through the same
+// manager used by the two native scans, and only when included in their list.
+struct ScanId { uint8_t bytes[16]; };
+static std::vector<ScanId> g_secondaryIds;
+// Diagnostic only. Compare the first inventory's largest secondary container with the actual scan.
+static ScanId g_previousChoice{};
+static int g_scanLog = 0;
+static void collectInventoryIds() {
+    g_secondaryIds.clear();
+    g_previousChoice = {};
+    std::vector<UObject*> inventories;
+    UObjectGlobals::FindAllOf(STR("PalPlayerInventoryData"), inventories);
+    bool first = true;
+    for (auto inv : inventories) {
+        if (!inv) continue;
+        auto ip = reinterpret_cast<uint8_t*>(inv);
+        auto common = ip + OFF_INV_MYINFO;
+        if (guidZero(common)) continue;
+        auto multi = *reinterpret_cast<uint8_t**>(ip + OFF_INV_MULTI);
+        if (!multi) continue;
+        auto list = reinterpret_cast<RawTArray*>(multi + OFF_MULTI_CONTS);
+        if (!list->data || list->num <= 0 || list->num > 64 || list->max < list->num) continue;
+        int largest = -1;
+        for (int i = 0; i < list->num; ++i) {
+            auto c = reinterpret_cast<uint8_t**>(list->data)[i];
+            if (!c) continue;
+            auto id = c + OFF_CONT_ID;
+            if (guidZero(id) || !std::memcmp(id, common, 16)) continue;
+            auto slots = reinterpret_cast<RawTArray*>(c + OFF_CONT_SLOTS);
+            if (slots->num < 0 || slots->num > 4096) continue;
+            ScanId copy{};
+            std::memcpy(copy.bytes, id, 16);
+            g_secondaryIds.push_back(copy);
+            if (first && slots->num > largest) {
+                largest = slots->num;
+                g_previousChoice = copy;
+            }
+        }
+        first = false;
+    }
+    if (g_verbose && g_scanLog < 40)
+        Output::send(STR("[ISGATE] T3 inventories={} secondaryIDs={}\n"), (int)inventories.size(), (int)g_secondaryIds.size());
+}
+static UObject* scanContainer(void* context, const RawTArray* ids, const CharType* label) {
+    if (!context || !ids || !ids->data || ids->num <= 0 || ids->num > 4096 || ids->max < ids->num) return nullptr;
+    using Manager = void*(__fastcall*)(void*);
+    using Resolve = UObject*(__fastcall*)(void*, const uint8_t*);
+    auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    auto manager = reinterpret_cast<Manager>(base + 0x33d4ff0)(context);
+    if (!manager) return nullptr;
+    auto resolve = reinterpret_cast<Resolve>(base + 0x3034440);
+    UObject* best = nullptr;
+    int largest = -1;
+    bool previousListed = false;
+    for (int i = 0; i < ids->num; ++i) {
+        auto id = ids->data + 16 * i;
+        if (guidZero(id)) continue;
+        if (!std::memcmp(id, g_previousChoice.bytes, 16)) previousListed = true;
+        bool owned = false;
+        for (const auto& candidate : g_secondaryIds) {
+            if (!std::memcmp(id, candidate.bytes, 16)) { owned = true; break; }
+        }
+        if (!owned) continue;
+        auto obj = resolve(manager, id);
+        auto c = reinterpret_cast<uint8_t*>(obj);
+        if (!c || std::memcmp(c + OFF_CONT_ID, id, 16)) continue;
+        auto slots = reinterpret_cast<RawTArray*>(c + OFF_CONT_SLOTS);
+        if (slots->num < 0 || slots->num > 4096 || slots->max < slots->num || (slots->num && !slots->data)) continue;
+        if (slots->num > largest) { best = obj; largest = slots->num; }
+    }
+    if (g_verbose && g_scanLog++ < 40)
+        Output::send(STR("[ISGATE] T3 {} ids={} firstChoiceListed={} chosenSlots={} remoteSlots={}\n"),
+                     label, ids->num, previousListed, largest, (int)g_mintedSlots.size());
+    return best;
+}
 static UObject* g_itemUtilCdo = nullptr;
 static UFunction* g_createSlotFn = nullptr;
 static UObject* createLocalSlot(void* wc, const FName& id, int32_t count) {
@@ -223,14 +304,9 @@ static void mintPoolSlots() {
     }
 }
 static int g_injDiag = 0;
-//! APPEND (not replace): cont5 is the player's PRECIOUS-ITEMS container (implants / collectibles). The old
-//! code swapped cont5's ENTIRE slot array out for the minted buffer; if restoreMinted was ever skipped (a
-//! throwing/AV-ing native scan, or a raced g_donorCont), cont5 stayed detached and the player's implants
-//! VANISHED until a re-login rebuilt them from the save. Instead we keep every real slot and APPEND the
-//! minted ones after them: [real 0..num-1][minted...]. cont5's real items contribute 0 to build recipes
-//! (they aren't recipe materials — the reason cont5 was chosen as donor), so the count is unchanged, while
-//! the implant/craft UI still sees the real slots. Even a leaked swap can no longer hide or lose them.
-static void injectMinted() {
+//! Keep the original slots in place at the front of the temporary array. Secondary
+//! containers can hold collectibles or other real items that must remain visible.
+static void injectMinted(void* context, void* ids, const CharType* label) {
     if (g_swapped2 || g_mintedSlots.empty()) return;
     //! OUT-OF-CAMP GATE: cross-camp items must ONLY appear while the player stands INSIDE a camp. The pool
     //! persists in g_mintedSlots after a reply, and the not-in-camp pool-clear in chClientTrigger only runs
@@ -245,13 +321,12 @@ static void injectMinted() {
         if (g_verbose && g_injDiag < 8) { ++g_injDiag; Output::send(STR("[ISGATE] INJ skip: out of camp -> dropped stale pool\n")); }
         return;
     }
-    UObject* dc = g_donorCont; if (!dc) return;
+    UObject* dc = scanContainer(context, static_cast<RawTArray*>(ids), label);
+    if (!dc) return;
     RawTArray* slots = (RawTArray*)((uint8_t*)dc + OFF_CONT_SLOTS);
     if (slots->num < 0 || slots->num > 4096) return;             // sanity: don't touch a garbage array
-    g_savedDonorArr = *slots;                                    // save cont5's real {data,num,max}
-    //! combined = real slots (kept, so implants stay visible + in-scan) then minted slots. Stamp each minted
-    //! slot so the scan accepts it as belonging to cont5: ContainerId (@0x11C) = cont5's ID (@0x38), and give
-    //! it a SlotIndex (@0x118) matching its position in the combined array.
+    g_savedDonorArr = *slots;                                    // save the selected container's {data,num,max}
+    // The native scan expects the container ID and slot index to match the borrowed array.
     uint8_t* cid = (uint8_t*)dc + OFF_CONT_ID;
     g_swapBuf.clear();
     g_swapBuf.reserve((size_t)g_savedDonorArr.num + g_mintedSlots.size());
@@ -277,68 +352,18 @@ static void restoreMinted() {
 }
 static int g_injectDepth = 0;   // re-entrancy guard: only the OUTERMOST detour swaps/restores (they nest)
 
-//! Called at the top of each detour (CHEAP, no scans, no network). ONLY re-mints when the pool just changed.
-//! It no longer flags the network trigger: triggering is driven by genuine menu-open / camp-enter hooks. The
-//! collector is shared with the ammo HUD, so the old detour-gap heuristic here fired the channel during
-//! normal play and saturated the reliable RPC queue. The transient array-swap is done by injectMinted/
-//! restoreMinted around the native scan, so g_swapped2 is false in here.
+//! Rebuild the IDs and slots on the first scan after a pool change. Scans are
+//! shared with the HUD and must never trigger network requests themselves.
 static void clientDetourTick() {
-    if (g_poolDirty) { mintPoolSlots(); g_poolDirty = false; }
+    if (g_poolDirty) {
+        collectInventoryIds();
+        mintPoolSlots();
+        g_poolDirty = false;
+    }
 }
 
-//! Find the LOCAL player's Common container by matching MyInventoryInfo.CommonContainerId against each
-//! aggregated container's UPalContainerBase.ID. Client has exactly one inventory.
-static UObject* findCommonContainer() {
-    //! SEH: the aggregated container array can momentarily hold a dangling entry (a container freed mid-mutation
-    //! on the game thread while this runs on the UE4SS thread); reading cont+0x38 then AVs (crash_2026_07_26).
-    //! POD-only body -> safe to guard; a fault just yields "no common container this tick".
-    __try {
-        UObject* inv = UObjectGlobals::FindFirstOf(STR("PalPlayerInventoryData"));   // ALWAYS fresh -> current live object (never cache: a stale ptr dangles)
-        if (!inv) return nullptr;
-        uint8_t* ip = (uint8_t*)inv;
-        uint8_t* commonId = ip + OFF_INV_MYINFO;
-        UObject* multi = *(UObject**)(ip + OFF_INV_MULTI);
-        if (!multi) return nullptr;
-        RawTArray* conts = (RawTArray*)((uint8_t*)multi + OFF_MULTI_CONTS);
-        if (!conts->data || conts->num <= 0 || conts->num > 64) return nullptr;
-        for (int i = 0; i < conts->num; ++i) {
-            UObject* cont = ((UObject**)conts->data)[i];
-            if (!cont) continue;
-            if (std::memcmp((uint8_t*)cont + OFF_CONT_ID, commonId, 16) == 0) return cont;
-        }
-        return nullptr;
-    } __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
-}
-//! The player's largest non-Common inventory container (= the ~230-slot "cont5"), which is NOT part of the
-//! material-count set (proven: injecting it yields CountItemNum 0). SAFE donor: player-owned, never scanned
-//! independently, so our transiently-swapped slots can't be double-counted.
-static UObject* findDonorContainer() {
-    __try {   // same dangling-container guard as findCommonContainer (reads c+0x70)
-        UObject* inv = UObjectGlobals::FindFirstOf(STR("PalPlayerInventoryData"));   // ALWAYS fresh -> current live object (never cache)
-        if (!inv) return nullptr;
-        UObject* multi = *(UObject**)((uint8_t*)inv + OFF_INV_MULTI);
-        if (!multi) return nullptr;
-        RawTArray* conts = (RawTArray*)((uint8_t*)multi + OFF_MULTI_CONTS);
-        if (!conts->data || conts->num <= 0 || conts->num > 64) return nullptr;
-        UObject* best = nullptr; int bestN = -1;
-        for (int i = 0; i < conts->num; ++i) {
-            UObject* c = ((UObject**)conts->data)[i];
-            if (!c || c == g_common) continue;
-            int nsl = ((RawTArray*)((uint8_t*)c + OFF_CONT_SLOTS))->num;
-            if (nsl > bestN) { bestN = nsl; best = c; }
-        }
-        return best;
-    } __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
-}
-
-// ============================================================================
-//  Locate patch sites from function names (no byte signatures)
-// ============================================================================
-//! Each site is a C++ body reached from one reflected UFunction. Short names that exist on more than one
-//! class are never searched on their own: GetItemStackCount64 is taken from the class that owns
-//! OnReadyModuleItemStackInfo, and GetBaseCampBelongTo is the body behind the GetBaseCampModelBelongTo
-//! overload whose callee is not a shared helper. The remaining bodies are the uniquely least-called
-//! function on that walk. Zero or two answers skips the site.
+//  Test4 targets one Steam build. Call counts alone give ambiguous results for
+//  catalog and consume. Check every entry before installing any detour.
 struct Target { const CharType* name; uint64_t tramp; PLH::x64Detour* det; bool hooked; uintptr_t addr; };
 static Target g_collect    = { STR("collector"),          0, nullptr, false, 0 };
 static Target g_7d0        = { STR("catalog"),            0, nullptr, false, 0 };
@@ -352,224 +377,91 @@ struct ResolvedSites {
     uint32_t collector = 0, catalog = 0, placement = 0;
     uint32_t getIds = 0, camp = 0, consume = 0, stack = 0;
 };
-static std::vector<std::pair<uint32_t, uint32_t>> g_fnSpan;   // .pdata (begin, end) RVAs
-static std::unordered_map<uint32_t, int> g_callers;           // direct-call target RVA -> caller count
-static uint32_t g_textLo = 0, g_textHi = 0;
 
-static int callerCount(uint32_t rva) {
-    auto it = g_callers.find(rva);
-    return it == g_callers.end() ? 0 : it->second;
-}
-static bool spanOf(uint32_t rva, uint32_t& begin, uint32_t& end) {
-    size_t lo = 0, hi = g_fnSpan.size();
-    while (lo < hi) {
-        size_t mid = (lo + hi) / 2;
-        if (g_fnSpan[mid].first <= rva) lo = mid + 1; else hi = mid;
-    }
-    if (lo == 0) return false;
-    auto s = g_fnSpan[lo - 1];
-    if (rva < s.first || rva >= s.second) return false;
-    begin = s.first; end = s.second;
-    return true;
-}
-static void directCalls(uintptr_t base, uint32_t rva, std::vector<uint32_t>& out) {
-    uint32_t begin, end;
-    if (!spanOf(rva, begin, end)) return;
-    uint32_t size = end - begin;
-    if (size > 0x20000) size = 0x20000;
-    const uint8_t* p = (const uint8_t*)(base + begin);
-    for (uint32_t i = 0; i + 5 <= size; ++i) {
-        if (p[i] != 0xE8) continue;
-        int32_t rel; std::memcpy(&rel, p + i + 1, 4);
-        int64_t dest = (int64_t)begin + (int64_t)i + 5 + rel;
-        if (dest < (int64_t)g_textLo || dest >= (int64_t)g_textHi) continue;
-        uint32_t d = (uint32_t)dest;
-        if (std::find(out.begin(), out.end(), d) == out.end()) out.push_back(d);
-    }
-}
-static bool indexCalls(uintptr_t base) {
-    auto* dos = (IMAGE_DOS_HEADER*)base;
-    auto* nt  = (IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
-    auto* sec = IMAGE_FIRST_SECTION(nt);
-    const uint8_t* text = nullptr; size_t textSize = 0;
-    for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
-        if (std::memcmp(sec[i].Name, ".text", 5) != 0 || sec[i].Name[5] != 0) continue;
-        g_textLo = sec[i].VirtualAddress;
-        textSize = sec[i].Misc.VirtualSize;
-        g_textHi = g_textLo + (uint32_t)textSize;
-        text = (const uint8_t*)(base + g_textLo);
-        break;
-    }
-    if (!text || textSize < 16) return false;
-    auto& exc = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
-    if (!exc.VirtualAddress || exc.Size < sizeof(RUNTIME_FUNCTION)) return false;
-    auto* rt = (RUNTIME_FUNCTION*)(base + exc.VirtualAddress);
-    DWORD n = exc.Size / sizeof(RUNTIME_FUNCTION);
-    g_fnSpan.clear(); g_fnSpan.reserve(n);
-    for (DWORD i = 0; i < n; ++i)
-        if (rt[i].BeginAddress < rt[i].EndAddress)
-            g_fnSpan.emplace_back(rt[i].BeginAddress, rt[i].EndAddress);
-    std::sort(g_fnSpan.begin(), g_fnSpan.end());
-    g_callers.clear(); g_callers.reserve(n);
-    for (size_t i = 0; i + 5 <= textSize; ++i) {
-        if (text[i] != 0xE8) continue;
-        int32_t rel; std::memcpy(&rel, text + i + 1, 4);
-        int64_t dest = (int64_t)g_textLo + (int64_t)i + 5 + rel;
-        if (dest >= (int64_t)g_textLo && dest < (int64_t)g_textHi) g_callers[(uint32_t)dest] += 1;
-    }
-    return true;
-}
-static void functionsNamed(const CharType* name, std::vector<UFunction*>& out) {
-    std::vector<UObject*> found;
-    UObjectGlobals::FindObjects(STR("Function"), name, found);
-    for (UObject* o : found) if (o) out.push_back(static_cast<UFunction*>(o));
-}
-static UFunction* functionNamed(const CharType* name) {
-    std::vector<UFunction*> found;
-    functionsNamed(name, found);
-    return found.size() == 1 ? found[0] : nullptr;
-}
-static uint32_t execRva(uintptr_t base, UFunction* fn) {
-    if (!fn) return 0;
-    uintptr_t fp = (uintptr_t)fn->GetFuncPtr();
-    if (fp < base) return 0;
-    return (uint32_t)(fp - base);
-}
-//! The one direct call made by exactly `callers` places. Two such calls, or none, is not an answer.
-static uint32_t calleeCalledBy(uintptr_t base, uint32_t fn, int callers) {
-    std::vector<uint32_t> calls;
-    directCalls(base, fn, calls);
-    uint32_t hit = 0;
-    for (uint32_t c : calls) {
-        if (callerCount(c) != callers) continue;
-        if (hit) return 0;
-        hit = c;
-    }
-    return hit;
-}
-//! The least-called direct call inside [lo, hi]. A tie is not an answer.
-static uint32_t leastCalledCallee(uintptr_t base, uint32_t fn, int lo, int hi) {
-    std::vector<uint32_t> calls;
-    directCalls(base, fn, calls);
-    uint32_t hit = 0; int best = 0x7fffffff; int ties = 0;
-    for (uint32_t c : calls) {
-        int n = callerCount(c);
-        if (n < lo || n > hi) continue;
-        if (n < best) { best = n; hit = c; ties = 1; }
-        else if (n == best) ++ties;
-    }
-    return ties == 1 ? hit : 0;
-}
-static void callersOf(uintptr_t base, uint32_t dest, std::vector<uint32_t>& parents) {
-    if (!dest || g_textHi <= g_textLo) return;
-    const uint8_t* text = (const uint8_t*)(base + g_textLo);
-    size_t size = (size_t)g_textHi - g_textLo;
-    for (size_t i = 0; i + 5 <= size; ++i) {
-        if (text[i] != 0xE8) continue;
-        int32_t rel; std::memcpy(&rel, text + i + 1, 4);
-        int64_t d = (int64_t)g_textLo + (int64_t)i + 5 + rel;
-        if ((uint32_t)d != dest) continue;
-        uint32_t begin, end;
-        if (!spanOf(g_textLo + (uint32_t)i, begin, end)) continue;
-        if (std::find(parents.begin(), parents.end(), begin) == parents.end()) parents.push_back(begin);
-    }
-}
 static ResolvedSites resolveSites(uintptr_t base) {
-    ResolvedSites s;
-    if (!indexCalls(base)) return s;
-    try {
-        if (UFunction* ready = functionNamed(STR("OnReadyModuleItemStackInfo"))) {
-            UObject* cls = ready->GetOuterPrivate();
-            StringType path = cls ? cls->GetPathName() + STR(":GetItemStackCount64") : StringType();
-            auto* stack = cls ? static_cast<UFunction*>(UObjectGlobals::FindObject(STR("Function"), path.c_str())) : nullptr;
-            if (stack) s.stack = calleeCalledBy(base, execRva(base, stack), 1);
-        }
-        std::vector<UFunction*> camps;
-        functionsNamed(STR("GetBaseCampModelBelongTo"), camps);
-        for (UFunction* fn : camps) {
-            std::vector<uint32_t> calls; directCalls(base, execRva(base, fn), calls);
-            uint32_t body = 0; int moderate = 0;
-            for (uint32_t c : calls) {
-                int n = callerCount(c);
-                if (n < 1 || n > 500) continue;
-                body = c; ++moderate;
-            }
-            if (moderate != 1) continue;
-            if (s.camp) { s.camp = 0; break; }
-            s.camp = body;
-        }
-        if (UFunction* count = functionNamed(STR("CountLocalPlayerInsideBaseCampItemNum64"))) {
-            uint32_t helper = calleeCalledBy(base, execRva(base, count), 1);
-            if (helper) s.getIds = leastCalledCallee(base, helper, 2, 0x7fffffff);
-        }
-        if (UFunction* collect = functionNamed(STR("CollectLocalPlayerControllableItemInfos")))
-            s.collector = leastCalledCallee(base, execRva(base, collect), 2, 40);
-        uint32_t walk = s.collector ? leastCalledCallee(base, s.collector, 1, 20) : 0;
-        if (walk) {
-            std::vector<uint32_t> calls; directCalls(base, walk, calls);
-            uint32_t first = 0, second = 0; int f1 = 0x7fffffff, f2 = 0x7fffffff, n1 = 0, n2 = 0;
-            for (uint32_t c : calls) {
-                int n = callerCount(c); if (n < 1) continue;
-                if (n < f1) { f2 = f1; second = first; f1 = n; first = c; }
-                else if (n < f2) { f2 = n; second = c; }
-            }
-            for (uint32_t c : calls) { int n = callerCount(c); if (n == f1) ++n1; if (n == f2) ++n2; }
-            if (n1 == 1 && n2 == 1) {
-                s.placement = first;
-                std::vector<uint32_t> parents; callersOf(base, second, parents);
-                uint32_t parent = 0; int np = 0;
-                for (uint32_t p : parents) if (callerCount(p) == 1) { parent = p; ++np; }
-                if (np == 1) s.catalog = calleeCalledBy(base, parent, 1);
-            }
-        }
-        if (s.getIds) {
-            std::vector<uint32_t> parents; callersOf(base, s.getIds, parents);
-            bool clash = false;
-            for (uint32_t p : parents) {
-                std::vector<uint32_t> calls; directCalls(base, p, calls);
-                for (uint32_t c : calls) {
-                    if (c == s.getIds || callerCount(c) != 2) continue;
-                    if (s.consume && s.consume != c) clash = true;
-                    s.consume = c;
-                }
-            }
-            if (clash) s.consume = 0;
-        }
-    } catch (...) {}
-    g_fnSpan.clear(); g_callers.clear();
-    return s;
+    auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return {};
+    auto nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->FileHeader.TimeDateStamp != 0x6b20e3db ||
+        nt->OptionalHeader.SizeOfImage != 0x9c95000) return {};
+    ResolvedSites sites;
+    sites.collector = 0x3060f00;
+    if (std::memcmp(reinterpret_cast<const void*>(base + sites.collector),
+                    "\x48\x89\x5c\x24\x08\x48\x89\x6c\x24\x18\x48\x89\x74\x24\x20\x48\x89\x54\x24\x10\x57\x41\x56\x41", 24) != 0) return {};
+    sites.catalog = 0x3060710;
+    if (std::memcmp(reinterpret_cast<const void*>(base + sites.catalog),
+                    "\x48\x89\x5c\x24\x20\x55\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8d\x6c\x24\xf0\x48\x81\xec", 24) != 0) return {};
+    sites.placement = 0x3060aa0;
+    if (std::memcmp(reinterpret_cast<const void*>(base + sites.placement),
+                    "\x40\x55\x53\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8d\x6c\x24\xd8\x48\x81\xec\x28\x01\x00", 24) != 0) return {};
+    sites.getIds = 0x2dda640;
+    if (std::memcmp(reinterpret_cast<const void*>(base + sites.getIds),
+                    "\x40\x55\x53\x56\x57\x41\x54\x41\x56\x41\x57\x48\x8b\xec\x48\x81\xec\x80\x00\x00\x00\x48\x8b\x05", 24) != 0) return {};
+    sites.camp = 0x3090d50;
+    if (std::memcmp(reinterpret_cast<const void*>(base + sites.camp),
+                    "\x40\x53\x48\x83\xec\x20\x48\x8b\xd9\xe8\x72\x54\x34\x00\x48\x8d\x93\xb0\x00\x00\x00\x48\x8b\xc8", 24) != 0) return {};
+    sites.consume = 0x2dfd080;
+    if (std::memcmp(reinterpret_cast<const void*>(base + sites.consume),
+                    "\x48\x89\x5c\x24\x10\x55\x56\x57\x41\x54\x41\x55\x41\x56\x41\x57\x48\x8d\x6c\x24\xd0\x48\x81\xec", 24) != 0) return {};
+    sites.stack = 0x334ec90;
+    if (std::memcmp(reinterpret_cast<const void*>(base + sites.stack),
+                    "\x48\x89\x5c\x24\x10\x55\x56\x57\x48\x8d\x6c\x24\xb9\x48\x81\xec\x90\x00\x00\x00\x48\x8b\xf9\x48", 24) != 0) return {};
+    if (std::memcmp(reinterpret_cast<const void*>(base + 0x33d4ff0),
+                    "\x40\x57\x48\x83\xec\x20\x48\x8b\x01\xff\x90\x88\x01\x00\x00\x48\x8b\xf8\x48\x85\xc0\x74\x64\xf7", 24)) return {};
+    if (std::memcmp(reinterpret_cast<const void*>(base + 0x3034440),
+                    "\x48\x89\x5c\x24\x08\x48\x89\x6c\x24\x10\x56\x57\x41\x56\x48\x83\xec\x30\x48\x8b\xea\x48\x8b\xf1", 24)) return {};
+    return sites;
 }
 
-//! The 3 material-scan functions the remote client detours: collector (craft + build-confirm haves),
-//! catalog (build-open availability), placement (per-recipe placement counter). Real injected numbers make
-//! the native gates pass on their own (bisection 2026-07-17 removed the old "optimistic gate" overrides), so
-//! only these 3 remain.
+//! The catalog and placement detours have the container list. Only the
+//! outermost scan borrows a container, and it restores it in __finally.
 
-//! Each detour (remote client only): tick + transient array-swap cont5's slots -> our minted buffer around
-//! the native scan, restore after. Outermost-only guard because these functions nest. On the authority the
-//! isClient() guard makes it a pure pass-through (the server reads merged containers natively).
+// Both game functions return an array of { FName, int32 count } records.
+// Inspect only the completed scan, after restoring the real container.
+static void traceBuild(int path, const void* result, bool appended) {
+    if (!g_verbose || menuIndex > 150 || buildTrace[path] >= (path ? 20 : 4)) return;
+    ++buildTrace[path];
+    const auto out = static_cast<const RawTArray*>(result);
+    if (!out || out->num < 0 || out->num > 8192 || out->max < out->num || (out->num && !out->data)) return;
+    static_assert(sizeof(FName) == 8);
+    int matched = 0, smaller = 0, woodTotal = -1;
+    const FName wood(STR("Wood"));
+    for (int i = 0; i < out->num; ++i) {
+        const auto row = out->data + i * 12;
+        FName id;
+        int32_t count;
+        std::memcpy(&id, row, 8);
+        std::memcpy(&count, row + 8, 4);
+        if (id == wood) woodTotal = count;
+        const int remote = poolGet(id);
+        if (remote <= 0) continue;
+        ++matched;
+        if (count < remote) ++smaller;
+    }
+    Output::send(STR("[ISGATE] T4 {} menu={} appended={} rows={} matched={} belowRemote={} woodTotal={} woodRemote={}\n"),
+        path ? STR("placement") : STR("catalog"), menuIndex, appended, out->num, matched, smaller, woodTotal, poolGet(wood));
+}
+
 typedef int64_t(__fastcall* tCollect)(void*, void*, void*, uint8_t);   // (ctx, reqIds, OUT, type)
 static int64_t __fastcall hkCollect(void* c, void* r, void* o, uint8_t t) {
     if (!isClient(c)) return reinterpret_cast<tCollect>(g_collect.tramp)(c, r, o, t);
-    g_lastWc = c; checkWorld(c); clientDetourTick();
-    bool outer = (g_injectDepth == 0);
-    if (outer) injectMinted();
-    ++g_injectDepth;
-    int64_t x = 0;
-    __try { x = reinterpret_cast<tCollect>(g_collect.tramp)(c, r, o, t); }
-    __finally { --g_injectDepth; if (outer) restoreMinted(); }   // ALWAYS restore cont5, even if the scan throws/AVs
-    return x;
+    // The outer collector has recipe IDs, not container IDs. Its nested
+    // placement scan has the actual list, so only swap inside that call.
+    return reinterpret_cast<tCollect>(g_collect.tramp)(c, r, o, t);
 }
 typedef int64_t(__fastcall* t7d0)(void*, void*, void*);   // catalog (ctx, containers, OUT)
 static int64_t __fastcall hk7d0(void* a1, void* a2, void* o) {
     if (!isClient(a1)) return reinterpret_cast<t7d0>(g_7d0.tramp)(a1, a2, o);
     g_lastWc = a1; checkWorld(a1); clientDetourTick();
     bool outer = (g_injectDepth == 0);
-    if (outer) injectMinted();
+    if (outer) injectMinted(a1, a2, STR("catalog"));
+    bool appended = g_swapped2;
     ++g_injectDepth;
     int64_t x = 0;
     __try { x = reinterpret_cast<t7d0>(g_7d0.tramp)(a1, a2, o); }
-    __finally { --g_injectDepth; if (outer) restoreMinted(); }   // ALWAYS restore cont5, even if the scan throws/AVs
+    __finally { --g_injectDepth; if (outer) restoreMinted(); }   // restore the borrowed container even if the scan throws
+    if (outer) traceBuild(0, o, appended);
     return x;
 }
 typedef int64_t(__fastcall* tAc0)(void*, void*, void*, void*);   // placement (ctx, containers, reqIds, OUT)
@@ -577,11 +469,13 @@ static int64_t __fastcall hkAc0(void* a1, void* a2, void* r, void* o) {
     if (!isClient(a1)) return reinterpret_cast<tAc0>(g_ac0.tramp)(a1, a2, r, o);
     g_lastWc = a1; checkWorld(a1); clientDetourTick();
     bool outer = (g_injectDepth == 0);
-    if (outer) injectMinted();
+    if (outer) injectMinted(a1, a2, STR("placement"));
+    bool appended = g_swapped2;
     ++g_injectDepth;
     int64_t x = 0;
     __try { x = reinterpret_cast<tAc0>(g_ac0.tramp)(a1, a2, r, o); }
-    __finally { --g_injectDepth; if (outer) restoreMinted(); }   // ALWAYS restore cont5, even if the scan throws/AVs
+    __finally { --g_injectDepth; if (outer) restoreMinted(); }   // restore the borrowed container even if the scan throws
+    if (outer) traceBuild(1, o, appended);
     return x;
 }
 
@@ -670,6 +564,7 @@ static void srvDiscoverReconcile() {
         UObject* model  = *(UObject**)(elems + (size_t)i * 0x20 + 0x10);       // TPair::Value = concrete model
         if (!model || (!srvClassIs(model, SRV_CHEST_CLASS) && !srvClassIs(model, SRV_STORAGE_CLASS))) continue;
         UObject* camp = srvCampModelOf(model); if (!camp) continue;
+        if (guidZero(reinterpret_cast<const uint8_t*>(camp) + OFF_CAMP_GROUPID)) continue;
         GuildData& g = fresh[srvGuildKey(camp)];
         g.models.insert(model); g.modelCamp[model] = camp;
         UObject* st = srvStorageOf(camp); if (st) { g.storages.insert(st); g.storageCamp[st] = camp; }
@@ -679,6 +574,7 @@ static void srvDiscoverReconcile() {
     int campsSeen = 0;   // (b) every camp, incl. empty ones, becomes a cross-registration target
     { std::vector<UObject*> camps; UObjectGlobals::FindAllOf(STR("PalBaseCampModel"), camps);
       for (UObject* camp : camps) { if (!camp) continue;
+          if (guidZero(reinterpret_cast<const uint8_t*>(camp) + OFF_CAMP_GROUPID)) continue;
           GuildData& g = fresh[srvGuildKey(camp)];
           UObject* st = srvStorageOf(camp); if (st) { g.storages.insert(st); g.storageCamp[st] = camp; }
           ++campsSeen; } }
@@ -761,6 +657,7 @@ static UObject* __fastcall hkCampBelongTo(UObject* model) {
     UObject* real = reinterpret_cast<tCampBelongTo>(g_campBelong.tramp)(model);
     if (g_stackCountDepth > 0 && !g_stackCountCamp) g_stackCountCamp = real;
     if (!g_campOverride || !real || real == g_campOverride) return real;
+    if (guidZero(reinterpret_cast<const uint8_t*>(real) + OFF_CAMP_GROUPID)) return real;
     if (srvGuildKey(real) != srvGuildKey(g_campOverride)) return real;
     return g_campOverride;
 }
@@ -797,7 +694,7 @@ static const wchar_t*  CH_REQ_SENTINEL = L"ISREQ|";   // request payload tag: IS
 static const CharType* CH_REQ_FN   = STR("Debug_CheatCommand_ToServer");           // client->server request (FString)
 static const CharType* CH_REPLY_FN = STR("Debug_ReceiveCheatCommand_ToClient");    // server->client reply   (FString)
 static const uintptr_t OFF_CAMP_ID        = 0x58;    // UPalBaseCampModel.ID (FGuid) = the camp's own id (== client NowInsideBaseCampID)
-static const uintptr_t OFF_PAWN_CAMPCHECK = 0xC08;   // APalPlayerCharacter.InsideBaseCampCheckComponent
+static const uintptr_t OFF_PAWN_CAMPCHECK = 0xC80;   // APalPlayerCharacter.InsideBaseCampCheckComponent
 static const uintptr_t OFF_CHK_CAMPID     = 0xC0;    // UPalInsideBaseCampCheckComponent.NowInsideBaseCampID (FGuid)
 static int g_chLog = 0;
 
@@ -811,7 +708,7 @@ static UObject* srvCampById(const uint8_t* campGuid16) {
 }
 //! server: build "IS1|id:cnt,..." = the contents of every chest in the requester's GUILD but NOT in the
 //! requester's camp (= guild - own; the client shows its own camp natively). GROUND TRUTH: reads real
-//! UPalItemContainer ItemSlotArrays. Each camp-storage container carries OwnerMapObjectInstanceId (@0xF8) =
+//! UPalItemContainer ItemSlotArrays. Each camp-storage container carries OwnerMapObjectInstanceId (@0x110) =
 //! its chest's instance id; g_instToCamp (built in the reconcile) maps that id -> the chest's current camp.
 static std::wstring srvBuildForCamp(UObject* camp) {
     std::wstring out = CH_SENTINEL;
@@ -894,13 +791,15 @@ static void hkChReply(UnrealScriptFunctionCallableContext& ctx, void*) {
         if (nm.empty() || cnt <= 0) continue;
         np.emplace_back(FName(nm.c_str()), (int32_t)cnt); ++items;
     }
+    g_scanLog = 0;
+    snapshotAt = GetTickCount64();
     g_pool = std::move(np);
     g_poolDirty = true;   // re-mint on the next detour tick (needs g_lastWc, set by the detour)
     if (g_verbose && g_chLog < 200) { ++g_chLog; Output::send(STR("[ISGATE] CH-RECV len={} pool={} Wood={}\n"), (int)str.size(), items, poolGet(FName(STR("Wood")))); }
 }
 //! PURE-READ local in-camp test (factored from chClientTrigger's gate). Resolves the local pawn via the
 //! PlayerController's K2_GetPawn, then reads NowInsideBaseCampID's HIGH 8 bytes off the check component
-//! (@0xC08 -> @0xC0). "Inside" == first 8 bytes non-zero (the field isn't zeroed on exit; a real camp guid
+//! (@0xC80 -> @0xC0). "Inside" == first 8 bytes non-zero (the field isn't zeroed on exit; a real camp guid
 //! has a random non-zero high half). NO reflection on the check component (that AV'd out of camp as dev-3.2).
 //! THROTTLED: the probe (FindFirstOf(PalPlayerController) = O(all UObjects) + a K2_GetPawn ProcessEvent) is
 //! FAR too heavy to run per collect call — in-camp with a pool, injectMinted fires every frame, so an
@@ -963,15 +862,14 @@ static bool chClientTrigger() {
     if (g_verbose && g_chLog < 200) { ++g_chLog; Output::send(STR("[ISGATE] CH request sent camp={} myCalls={} hookFires={}\n"), hex, (unsigned)g_myCalls, (unsigned)g_hookFires); }
     return true;
 }
-//! client: EVENT-DRIVEN camp tracking (no polling). OnEnterBaseCamp fires when the local player enters a
-//! camp -> drop the old pool and flag a fresh request (fired from on_update). The reply arrives before a
-//! build menu opens, so there's no round-trip latency at collect time. OnExitBaseCamp is intentionally a
-//! no-op: it fires spuriously (enter+exit paired, and while standing still), and clearing the pool there
-//! dropped the display to 0 mid-build. The pool is refreshed on the next enter + on every menu-open edge.
+//! Discard the previous camp's pool and request a fresh snapshot on entry.
+//! Exit events can fire while standing still. The scan checks camp membership
+//! before appending any temporary slots.
 static void hkEnterCamp(UnrealScriptFunctionCallableContext& ctx, void*) {
     (void)ctx;
     if (!isClient()) return;
     g_pool.clear(); g_poolDirty = true; g_needTrigger = true;
+    snapshotAt = 0;
     if (g_verbose && g_chLog < 200) { ++g_chLog; Output::send(STR("[ISGATE] CH enter-camp -> flagged\n")); }
 }
 static void hkExitCamp(UnrealScriptFunctionCallableContext& ctx, void*) {
@@ -985,6 +883,12 @@ static void hkPush(UnrealScriptFunctionCallableContext& ctx, void*) {
     (void)ctx;
     if (!isClient()) return;
     g_needTrigger = true;
+    ++menuIndex;
+    buildTrace[0] = buildTrace[1] = 0;
+    if (g_verbose && menuIndex < 150) {
+        Output::send(STR("[ISGATE] T4 menu={} poolBefore={} ageMs={}\n"),
+                     menuIndex, (int)g_pool.size(), snapshotAt ? GetTickCount64() - snapshotAt : 0);
+    }
     if (g_verbose && g_chLog < 200) { ++g_chLog; Output::send(STR("[ISGATE] CH menu-open (Push) -> flagged\n")); }
 }
 //! client: the CRAFT/production menu does NOT route through UPalUserWidget:Push (confirmed live: build + ESC
@@ -995,6 +899,12 @@ static void hkCraftOpen(UnrealScriptFunctionCallableContext& ctx, void*) {
     (void)ctx;
     if (!isClient()) return;
     g_needTrigger = true;
+    ++menuIndex;
+    buildTrace[0] = buildTrace[1] = 0;
+    if (g_verbose && menuIndex < 150) {
+        Output::send(STR("[ISGATE] T4 menu={} poolBefore={} ageMs={}\n"),
+                     menuIndex, (int)g_pool.size(), snapshotAt ? GetTickCount64() - snapshotAt : 0);
+    }
     if (g_verbose && g_chLog < 200) { ++g_chLog; Output::send(STR("[ISGATE] CH menu-open (Craft) -> flagged\n")); }
 }
 static void installChannel() {
@@ -1033,11 +943,12 @@ static void resetState() {
     g_guilds.clear(); g_instToCamp.clear(); g_storageToCamp.clear(); g_campItemCounts.clear();
     for (UObject* s : g_mintedSlots) if (s) s->ClearRootSet();   // unroot so the old world's minted slots can be GC'd
     g_mintedSlots.clear();
-    g_common = nullptr; g_donorCont = nullptr;
+    g_secondaryIds.clear(); g_scanLog = 0;
     g_pool.clear();
     g_swapped2 = false; g_swapDonor = nullptr; g_swapBuf.clear();   // drop the append buffer + pinned donor of the old world
     g_srvInjecting = false; g_injectDepth = 0;
     g_poolDirty = false; g_needTrigger = false;
+    joinSync = {}; snapshotAt = 0;
     g_awaitingReply = false; g_lastTrigAt = 0;
     g_isSrv = -1; g_isDedi = -1; g_lastWc = nullptr;
     Output::send(STR("[ISGATE] world change -> full state reset\n"));
@@ -1097,7 +1008,7 @@ class ModIntegratedStorageCpp : public CppUserModBase
 public:
     ModIntegratedStorageCpp() : CppUserModBase()
     {
-        ModName = STR("IntegratedStorageCpp"); ModVersion = STR("3.7");
+        ModName = STR("IntegratedStorageCpp"); ModVersion = STR("3.7-Test4-client");
         ModDescription = STR("Cross-camp build/craft: use any same-guild camp's stored materials at any camp. Server cross-registers guild containers; the remote client displays the guild total via a custom ISI-free transport channel.");
         ModAuthors = STR("Sarfflow");
     }
@@ -1115,6 +1026,10 @@ public:
         Output::send(STR("[ISGATE] === IntegratedStorage {} loaded, base {:#x} ===\n"), ModVersion, base);
         Output::send(STR("[ISGATE] config: verbose={} reconcile_ms={}\n"), g_verbose, (int)g_reconcileMs);
         ResolvedSites sites = resolveSites(base);
+        if (!sites.collector) {
+            Output::send(STR("[ISGATE] Test4 disabled: unsupported game build or modified entry point.\n"));
+            return;
+        }
         auto maybe = [&](bool en, Target& t, uint32_t rva, uint64_t cb) {
             if (!en) { Output::send(STR("[ISGATE] {} OFF\n"), t.name); return; }
             install(base, t, rva, cb);
@@ -1130,9 +1045,17 @@ public:
         install(base, g_stackCount, sites.stack,   (uint64_t)&hkStackCount);
         //! Transport channel hooks (both ends; role-gated inside the handlers). Server consume is the ~8s
         //! reconcile in on_update. Native ISI is never touched.
+        if (!(g_collect.hooked && g_7d0.hooked && g_ac0.hooked && g_getIds.hooked &&
+              g_campBelong.hooked && g_consume.hooked && g_stackCount.hooked)) {
+            Output::send(STR("[ISGATE] Test4 disabled: incomplete hooks.\n"));
+            return;
+        }
         installChannel();
+        ready = true;
     }
+    bool ready = false;
     auto on_update() -> void override {
+        if (!ready) return;
         uint64_t now = GetTickCount64();
         //! ROLE-INDEPENDENT world-change probe (fixes SP->title->dedicated role caching). checkWorld() resets
         //! all cached world state INCLUDING g_isSrv when the UWorld pointer changes — but it was ONLY ever
@@ -1150,15 +1073,23 @@ public:
         //! Resolve role first; do nothing until it's known (title menu has no PalPlayerCharacter).
         if (g_isSrv < 0) { isClient(); return; }
         //! CLIENT: fire a pending channel trigger here — on_update is a top-level tick (safe for a NetServer
-        //! RPC). Flagged by the enter hook / menu-open edge; idle => no trigger => zero traffic.
+        //! RPC). Join prefetch shares the same rate limit as camp entry and menu refreshes.
         if (g_isSrv == 0) {
             //! back-pressure: fire only INSIDE a camp, at most one per CH_MIN_INTERVAL_MS, and never while a
             //! reply is still outstanding. The timeout releases a wedged lock if a reply was ever dropped.
             if (g_awaitingReply && (now - g_lastTrigAt) > CH_REPLY_TIMEOUT_MS) g_awaitingReply = false;
-            if (g_needTrigger && !g_awaitingReply && (now - g_lastTrigAt) > CH_MIN_INTERVAL_MS) {
+            const bool prefetch = joinSync.due(now);
+            if ((prefetch || g_needTrigger) && !g_awaitingReply && (now - g_lastTrigAt) > CH_MIN_INTERVAL_MS) {
                 g_lastTrigAt = now;                                  // throttle ATTEMPTS (in-camp check is inside chClientTrigger)
-                g_common = findCommonContainer(); g_donorCont = findDonorContainer();
-                if (chClientTrigger()) { g_needTrigger = false; g_awaitingReply = true; }   // consume + await only if actually sent
+
+                if (chClientTrigger()) {
+                    g_needTrigger = false;
+                    g_awaitingReply = true;
+                    if (prefetch) {
+                        joinSync.sent(now);
+                        if (g_verbose) Output::send(STR("[ISGATE] T4 prefetch={}\n"), joinSync.attempts);
+                    }
+                }
             }
             return;
         }
